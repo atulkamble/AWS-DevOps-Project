@@ -1,0 +1,241 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  AWS_REGION: us-west-2
+  ECR_REPOSITORY: aws-devops-app
+  EKS_CLUSTER_NAME: aws-devops-eks
+
+jobs:
+  test:
+    name: Test Application
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        cache-dependency-path: app/package-lock.json
+
+    - name: Install dependencies
+      working-directory: ./app
+      run: npm ci
+
+    - name: Run linting
+      working-directory: ./app
+      run: npm run lint
+
+    - name: Run tests
+      working-directory: ./app
+      run: npm test
+
+    - name: Run security audit
+      working-directory: ./app
+      run: npm audit --audit-level=high
+
+    - name: Build application
+      working-directory: ./app
+      run: npm run build --if-present
+
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        scan-type: 'fs'
+        scan-ref: '.'
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+
+    - name: Upload Trivy scan results to GitHub Security tab
+      uses: github/codeql-action/upload-sarif@v3
+      if: always()
+      with:
+        sarif_file: 'trivy-results.sarif'
+
+  build:
+    name: Build and Push Image
+    runs-on: ubuntu-latest
+    needs: [test, security]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+      tag: ${{ steps.image.outputs.tag }}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Generate image tag
+      id: image
+      run: |
+        BRANCH=${GITHUB_REF#refs/heads/}
+        TAG=${BRANCH}-${GITHUB_SHA::8}
+        IMAGE=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${TAG}
+        echo "image=${IMAGE}" >> $GITHUB_OUTPUT
+        echo "tag=${TAG}" >> $GITHUB_OUTPUT
+        echo "registry=${{ steps.login-ecr.outputs.registry }}" >> $GITHUB_OUTPUT
+
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./app
+        file: ./docker/Dockerfile
+        target: production
+        push: true
+        tags: |
+          ${{ steps.image.outputs.image }}
+          ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+        build-args: |
+          NODE_ENV=production
+
+    - name: Scan image with Trivy
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: ${{ steps.image.outputs.image }}
+        format: 'sarif'
+        output: 'trivy-image-results.sarif'
+
+    - name: Upload image scan results
+      uses: github/codeql-action/upload-sarif@v3
+      if: always()
+      with:
+        sarif_file: 'trivy-image-results.sarif'
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/develop'
+    environment: staging
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Update kubeconfig
+      run: |
+        aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER_NAME }}
+
+    - name: Deploy to staging namespace
+      run: |
+        # Create staging namespace if it doesn't exist
+        kubectl create namespace staging --dry-run=client -o yaml | kubectl apply -f -
+        
+        # Update image in deployment
+        sed -i 's|AWS_ACCOUNT_ID.dkr.ecr.AWS_REGION.amazonaws.com/aws-devops-app:latest|${{ needs.build.outputs.image }}|g' k8s/application.yaml
+        sed -i 's|namespace: aws-devops-app|namespace: staging|g' k8s/application.yaml
+        
+        # Apply manifests
+        kubectl apply -f k8s/ -n staging
+        
+        # Wait for deployment to be ready
+        kubectl rollout status deployment/aws-devops-app -n staging --timeout=300s
+
+    - name: Run smoke tests
+      run: |
+        # Get the service endpoint
+        EXTERNAL_IP=$(kubectl get svc aws-devops-app-service -n staging -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+        
+        # Wait for service to be ready
+        sleep 60
+        
+        # Run health check
+        curl -f http://$EXTERNAL_IP/health || exit 1
+        echo "Staging deployment successful!"
+
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    environment: production
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Update kubeconfig
+      run: |
+        aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER_NAME }}
+
+    - name: Deploy to production
+      run: |
+        # Update image in deployment
+        sed -i 's|AWS_ACCOUNT_ID.dkr.ecr.AWS_REGION.amazonaws.com/aws-devops-app:latest|${{ needs.build.outputs.image }}|g' k8s/application.yaml
+        
+        # Apply manifests
+        kubectl apply -f k8s/
+        
+        # Wait for deployment to be ready
+        kubectl rollout status deployment/aws-devops-app -n aws-devops-app --timeout=600s
+
+    - name: Verify deployment
+      run: |
+        # Check if all pods are running
+        kubectl get pods -n aws-devops-app -l app=aws-devops-app
+        
+        # Get the service endpoint
+        EXTERNAL_IP=$(kubectl get svc aws-devops-app-service -n aws-devops-app -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+        
+        # Wait for service to be ready
+        sleep 60
+        
+        # Run health check
+        curl -f http://$EXTERNAL_IP/health || exit 1
+        echo "Production deployment successful!"
+
+    - name: Notify deployment
+      if: success()
+      run: |
+        echo "🚀 Successfully deployed to production!"
+        echo "Image: ${{ needs.build.outputs.image }}"
+        echo "Tag: ${{ needs.build.outputs.tag }}"
