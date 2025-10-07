@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aws-devops-app
+  labels:
+    app: aws-devops-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: aws-devops-app
+  template:
+    metadata:
+      labels:
+        app: aws-devops-app
+    spec:
+      containers:
+      - name: aws-devops-app
+        image: atuljkamble/aws-devops-project:latest
+        ports:
+        - containerPort: 3000
+        env:
+        - name: NODE_ENV
+          value: "production"
+        - name: PORT
+          value: "3000"
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 3000
+          initialDelaySeconds: 5
+          periodSeconds: 5

@@ -32,7 +32,7 @@ print_header() {
 TERRAFORM_DIR="./terraform"
 APP_DIR="./app"
 K8S_DIR="./k8s"
-AWS_REGION="us-west-2"
+AWS_REGION="us-east-1"
 ECR_REPOSITORY="aws-devops-app"
 NAMESPACE="aws-devops-app"
 
